@@ -32,7 +32,7 @@ function allowMem(bucket: string, limit = 5, windowSec = 60) {
 
 let cachedCategories: CategoryTreeNode[] | null = null;
 let cachedCategoriesTime = 0;
-const API_CACHE_TTL_MS = 30_000;
+const API_CACHE_TTL_MS = 60_000;
 function invalidateCategories() {
   revalidateCatalog(); cachedCategories = null; cachedCategoriesTime = 0; }
 async function loadCategoryTree(): Promise<CategoryTreeNode[]> {
@@ -67,6 +67,8 @@ let cachedFirstCatalogWithPrice: any[] | null = null;
 let cachedFirstCatalogNoPriceTime = 0;
 let cachedFirstCatalogWithPriceTime = 0;
 const cachedProductDetail = new Map<string, { data: any; ts: number }>();
+const cachedCatalogResponses = new Map<string, { data: any; ts: number }>();
+const cachedStoredImages = new Map<string, { mimeType: string; buf: Buffer }>();
 function invalidateProducts() {
   revalidateCatalog();
   cachedTotalCount = null;
@@ -80,6 +82,7 @@ function invalidateProducts() {
   cachedFirstCatalogNoPriceTime = 0;
   cachedFirstCatalogWithPriceTime = 0;
   cachedProductDetail.clear();
+  cachedCatalogResponses.clear();
 }
 
 async function bodyJson(req:Request){try{return await req.json()}catch{return null}}
@@ -96,11 +99,21 @@ async function userRoute(req:Request,segments:string[]){
  if(segments[0]==='images'&&segments[1]&&method==='GET'){
   const imgId=segments[1];
   if(!/^[a-f0-9-]{36}$/.test(imgId))return jsonError('Image not found.',404);
+  const hit=cachedStoredImages.get(imgId);
+  if(hit){
+   return new NextResponse(new Uint8Array(hit.buf),{headers:{'Content-Type':hit.mimeType,'Cache-Control':'public, max-age=31536000, immutable'}});
+  }
   const r=await db().execute({sql:'SELECT mime_type,data FROM stored_images WHERE id=?',args:[imgId]});
   if(!r.rows.length)return jsonError('Image not found.',404);
   const row=r.rows[0]!;
+  const mimeType=String(row.mime_type||'image/webp');
   const buf=Buffer.from(String(row.data),'base64');
-  return new NextResponse(buf,{headers:{'Content-Type':String(row.mime_type||'image/webp'),'Cache-Control':'public, max-age=31536000, immutable'}});
+  if(cachedStoredImages.size>=80){
+   const firstKey=cachedStoredImages.keys().next().value;
+   if(firstKey!==undefined)cachedStoredImages.delete(firstKey);
+  }
+  cachedStoredImages.set(imgId,{mimeType,buf});
+  return new NextResponse(new Uint8Array(buf),{headers:{'Content-Type':mimeType,'Cache-Control':'public, max-age=31536000, immutable'}});
  }
  if(segments.join('/')==='auth/register'&&method==='POST'){
   if(!await csrf(req))return jsonError('Invalid request origin.',403);const b=await bodyJson(req),schema=z.object({name:nameSchema,firmName:z.string().trim().max(100).optional().default(''),mobile:mobileSchema,address:z.string().trim().max(250).optional().default(''),password:passwordSchema,confirmPassword:passwordSchema});const parsed=schema.safeParse(b);if(!parsed.success)return jsonError('Please check your registration details.');const {name,firmName,mobile,address,password,confirmPassword}=parsed.data;if(!validPassword(password,mobile)||confirmPassword!==password)return jsonError('Use a strong password and make sure the passwords match.');if(!await allow(`register:ip:${ip(req)}`)||!await allow(`register:mobile:${mobile}`))return jsonError('Too many attempts. Try again in a minute.',429);const hash=await bcrypt.hash(password,12);try{const r=await db().execute({sql:'INSERT INTO users(name,firm_name,mobile,address,password_hash) VALUES(?,?,?,?,?) RETURNING id,token_version',args:[name,firmName,mobile,address,hash]});const out=NextResponse.json({user:{name,firmName,mobile,address,role:'user'}},{status:201,headers:{'Cache-Control':'no-store'}});await setSession(out,'user',Number(r.rows[0]!.id),Number(r.rows[0]!.token_version));return out}catch{return jsonError('An account could not be created with those details.',409)}
@@ -127,43 +140,26 @@ async function userRoute(req:Request,segments:string[]){
   cachedSettingsTime = Date.now();
   return NextResponse.json(resObj, { headers: { 'Cache-Control': 'public, max-age=60, stale-while-revalidate=120' } });
  }
- const p=await principal();if(!p||(p.role!=='user'&&p.role!=='admin'))return jsonError('Sign in required.',401);if(p.role==='user'&&p.mustChange&&segments[0]!=='auth')return jsonError('Password change required.',403);
+ const p = await principal();
  if(segments[0]==='categories'&&method==='GET'){
   const tree = await loadCategoryTree();
-  return NextResponse.json({ categories: tree }, { headers: { 'Cache-Control': 'no-store' } });
+  return NextResponse.json({ categories: tree }, { headers: { 'Cache-Control': 'public, max-age=30, stale-while-revalidate=60' } });
  }
-   if(segments[0]==='prices'&&method==='GET'){
-    const fresh=await freshPrincipal();
-    if(!fresh?.canSeePrices)return NextResponse.json({prices:{},canSeePrices:false},{headers:{'Cache-Control':'private, no-store'}});
-    const url=new URL(req.url),rawIds=(url.searchParams.get('ids')||'').split(','),ids=rawIds.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0).slice(0,50);
-    if(!ids.length)return NextResponse.json({prices:{},canSeePrices:true},{headers:{'Cache-Control':'private, no-store'}});
-    const placeholders=ids.map(()=>'?').join(',');
-    const r=await db().execute({sql:`SELECT id,price FROM products WHERE id IN (${placeholders})`,args:ids});
-    const priceMap: Record<number, number> = {};
-    for(const row of r.rows){priceMap[Number(row.id)]=Number(row.price);}
-    return NextResponse.json({prices:priceMap,canSeePrices:true},{headers:{'Cache-Control':'private, no-store'}});
-  }
   if(segments[0]==='products'&&segments.length===1&&method==='GET'){
+    if(p?.role==='user'&&p.mustChange)return jsonError('Password change required.',403);
     const url = new URL(req.url);
     const { page, limit, offset } = pagination(url.searchParams.get('page'), url.searchParams.get('limit'), 24);
     const q = (url.searchParams.get('q') || '').trim().slice(0, 100);
     const cat = Number(url.searchParams.get('category')) || null;
     if (q && !await allow(`search:${ip(req)}`, 60)) return jsonError('Search limit reached. Try again shortly.', 429);
 
+    const canSeePrices = Boolean(p?.canSeePrices);
     const now = Date.now();
-    if (!q && !cat && page === 1 && cachedTotalCount !== null && now - cachedTotalCountTime < API_CACHE_TTL_MS) {
-      if (limit === 12) {
-        const hit = p.canSeePrices ? cachedHomeFeaturedWithPrice : cachedHomeFeaturedNoPrice;
-        const hitTime = p.canSeePrices ? cachedHomeFeaturedWithPriceTime : cachedHomeFeaturedNoPriceTime;
-        if (hit && now - hitTime < API_CACHE_TTL_MS) {
-          return NextResponse.json({ products: hit, page, limit, total: cachedTotalCount, canSeePrices: p.canSeePrices }, { headers: { 'Cache-Control': 'private, no-store' } });
-        }
-      } else if (limit === 24) {
-        const hit = p.canSeePrices ? cachedFirstCatalogWithPrice : cachedFirstCatalogNoPrice;
-        const hitTime = p.canSeePrices ? cachedFirstCatalogWithPriceTime : cachedFirstCatalogNoPriceTime;
-        if (hit && now - hitTime < API_CACHE_TTL_MS) {
-          return NextResponse.json({ products: hit, page, limit, total: cachedTotalCount, canSeePrices: p.canSeePrices }, { headers: { 'Cache-Control': 'private, no-store' } });
-        }
+    const catCacheKey = !q ? `${cat || 0}:${page}:${limit}:${canSeePrices ? 1 : 0}` : null;
+    if (catCacheKey) {
+      const catHit = cachedCatalogResponses.get(catCacheKey);
+      if (catHit && now - catHit.ts < API_CACHE_TTL_MS) {
+        return NextResponse.json(catHit.data, { headers: { 'Cache-Control': 'private, no-store' } });
       }
     }
 
@@ -189,9 +185,12 @@ async function userRoute(req:Request,segments:string[]){
       .execute({ sql: `SELECT COUNT(*) AS n FROM products p ${w}`, args })
       .then((r) => Number(r.rows[0]?.n || 0));
 
-    const priceCol = p.canSeePrices ? 'p.price,' : '';
+    const priceCol = canSeePrices ? 'p.price,' : '';
     const prodsPromise = db().execute({
-      sql: `SELECT p.id, p.name, p.description, ${priceCol} c.name AS category, c.id AS categoryId, p.created_at AS createdAt
+      sql: `SELECT p.id, p.name, p.description, ${priceCol} c.name AS category, c.id AS categoryId, p.created_at AS createdAt,
+            (SELECT public_id FROM product_images WHERE product_id = p.id ORDER BY sort_order ASC LIMIT 1) AS firstPublicId,
+            (SELECT version FROM product_images WHERE product_id = p.id ORDER BY sort_order ASC LIMIT 1) AS firstVersion,
+            (SELECT COUNT(*) FROM product_images WHERE product_id = p.id) AS imageCount
             FROM products p
             JOIN categories c ON c.id = p.category_id
             ${w}
@@ -203,32 +202,11 @@ async function userRoute(req:Request,segments:string[]){
     const [total, prodsResult] = await Promise.all([totalCountPromise, prodsPromise]);
     const prods = prodsResult.rows;
 
-    const imagesByProdId: Record<number, { publicId: string; version: string; count: number }> = {};
-    if (prods.length > 0) {
-      const pIds = prods.map(r => Number(r.id));
-      const placeholders = pIds.map(() => '?').join(',');
-      const imgsResult = await db().execute({
-        sql: `SELECT product_id, public_id, version, sort_order FROM product_images WHERE product_id IN (${placeholders}) ORDER BY sort_order ASC`,
-        args: pIds,
-      });
-
-      for (const img of imgsResult.rows) {
-        const pid = Number(img.product_id);
-        if (!imagesByProdId[pid]) {
-          imagesByProdId[pid] = {
-            publicId: String(img.public_id || ''),
-            version: String(img.version || '1'),
-            count: 1,
-          };
-        } else {
-          imagesByProdId[pid].count++;
-        }
-      }
-    }
-
     const items = prods.map(r => {
       const pid = Number(r.id);
-      const imgInfo = imagesByProdId[pid];
+      const firstPublicId = r.firstPublicId ? String(r.firstPublicId) : '';
+      const firstVersion = r.firstVersion ? String(r.firstVersion) : '1';
+      const imageCount = Number(r.imageCount || 0);
       const item: Record<string, any> = {
         id: pid,
         name: r.name,
@@ -237,10 +215,10 @@ async function userRoute(req:Request,segments:string[]){
         categoryId: r.categoryId,
         categoryPath: catPathMap.get(Number(r.categoryId)) || String(r.category),
         createdAt: r.createdAt,
-        image: cloudUrl(imgInfo?.publicId || '', imgInfo?.version || '1', 300),
-        imageCount: imgInfo ? imgInfo.count : 0,
+        image: cloudUrl(firstPublicId, firstVersion, 300),
+        imageCount,
       };
-      if (p.canSeePrices && typeof r.price === 'number') {
+      if (canSeePrices && typeof r.price === 'number') {
         item.price = r.price;
       }
       return item;
@@ -250,7 +228,7 @@ async function userRoute(req:Request,segments:string[]){
       cachedTotalCount = total;
       cachedTotalCountTime = Date.now();
       if (limit === 12) {
-        if (p.canSeePrices) {
+        if (canSeePrices) {
           cachedHomeFeaturedWithPrice = items;
           cachedHomeFeaturedWithPriceTime = Date.now();
         } else {
@@ -258,7 +236,7 @@ async function userRoute(req:Request,segments:string[]){
           cachedHomeFeaturedNoPriceTime = Date.now();
         }
       } else if (limit === 24) {
-        if (p.canSeePrices) {
+        if (canSeePrices) {
           cachedFirstCatalogWithPrice = items;
           cachedFirstCatalogWithPriceTime = Date.now();
         } else {
@@ -268,15 +246,37 @@ async function userRoute(req:Request,segments:string[]){
       }
     }
 
-    return NextResponse.json({
+    const responseBody = {
       products: items,
       page,
       limit,
       total,
-      canSeePrices: p.canSeePrices,
-    }, { headers: { 'Cache-Control': 'private, no-store' } });
+      canSeePrices,
+    };
+
+    if (catCacheKey) {
+      if (cachedCatalogResponses.size >= 60) {
+        const firstKey = cachedCatalogResponses.keys().next().value;
+        if (firstKey !== undefined) cachedCatalogResponses.delete(firstKey);
+      }
+      cachedCatalogResponses.set(catCacheKey, { data: responseBody, ts: Date.now() });
+    }
+
+    return NextResponse.json(responseBody, { headers: { 'Cache-Control': 'private, no-store' } });
  }
- if(segments[0]==='products'&&segments[1]&&method==='GET'){const id=Number(segments[1]);if(!Number.isSafeInteger(id)||id<1)return jsonError('Product not found.',404);const cacheKey=`${id}:${p.canSeePrices?1:0}`;const cached=cachedProductDetail.get(cacheKey);if(cached&&Date.now()-cached.ts<API_CACHE_TTL_MS){return NextResponse.json({product:cached.data},{headers:{'Cache-Control':'private, no-store'}})}const price=p.canSeePrices?'p.price,':'';const [r,imgs]=await Promise.all([db().execute({sql:`SELECT p.id,p.name,p.description,${price}c.name AS category,c.id AS categoryId FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=?`,args:[id]}),db().execute({sql:'SELECT public_id,version FROM product_images WHERE product_id=? ORDER BY sort_order',args:[id]})]);if(!r.rows.length)return jsonError('Product not found.',404);const prodData={...r.rows[0],images:imgs.rows.map(i=>cloudUrl(String(i.public_id),String(i.version),800))};cachedProductDetail.set(cacheKey,{data:prodData,ts:Date.now()});return NextResponse.json({product:prodData},{headers:{'Cache-Control':'private, no-store'}})}
+ if(segments[0]==='products'&&segments[1]&&method==='GET'){const canSeePrices=Boolean(p?.canSeePrices);const id=Number(segments[1]);if(!Number.isSafeInteger(id)||id<1)return jsonError('Product not found.',404);const cacheKey=`${id}:${canSeePrices?1:0}`;const cached=cachedProductDetail.get(cacheKey);if(cached&&Date.now()-cached.ts<API_CACHE_TTL_MS){return NextResponse.json({product:cached.data},{headers:{'Cache-Control':'private, no-store'}})}const price=canSeePrices?'p.price,':'';const [r,imgs]=await Promise.all([db().execute({sql:`SELECT p.id,p.name,p.description,${price}c.name AS category,c.id AS categoryId FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=?`,args:[id]}),db().execute({sql:'SELECT public_id,version FROM product_images WHERE product_id=? ORDER BY sort_order',args:[id]})]);if(!r.rows.length)return jsonError('Product not found.',404);const prodData={...r.rows[0],images:imgs.rows.map(i=>cloudUrl(String(i.public_id),String(i.version),800))};cachedProductDetail.set(cacheKey,{data:prodData,ts:Date.now()});return NextResponse.json({product:prodData},{headers:{'Cache-Control':'private, no-store'}})}
+ if(!p||(p.role!=='user'&&p.role!=='admin'))return jsonError('Sign in required.',401);if(p.role==='user'&&p.mustChange&&segments[0]!=='auth')return jsonError('Password change required.',403);
+   if(segments[0]==='prices'&&method==='GET'){
+    const fresh=await principal();
+    if(!fresh?.canSeePrices)return NextResponse.json({prices:{},canSeePrices:false},{headers:{'Cache-Control':'private, no-store'}});
+    const url=new URL(req.url),rawIds=(url.searchParams.get('ids')||'').split(','),ids=rawIds.map(Number).filter(n=>Number.isSafeInteger(n)&&n>0).slice(0,50);
+    if(!ids.length)return NextResponse.json({prices:{},canSeePrices:true},{headers:{'Cache-Control':'private, no-store'}});
+    const placeholders=ids.map(()=>'?').join(',');
+    const r=await db().execute({sql:`SELECT id,price FROM products WHERE id IN (${placeholders})`,args:ids});
+    const priceMap: Record<number, number> = {};
+    for(const row of r.rows){priceMap[Number(row.id)]=Number(row.price);}
+    return NextResponse.json({prices:priceMap,canSeePrices:true},{headers:{'Cache-Control':'private, no-store'}});
+  }
  return jsonError('Not found.',404)
 }
 

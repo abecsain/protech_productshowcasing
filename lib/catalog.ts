@@ -16,7 +16,7 @@ export interface CatalogProduct {
 
 export type CatalogCategory = CategoryTreeNode;
 
-const CACHE_TTL_MS = 30_000;
+const CACHE_TTL_MS = 60_000;
 const globalCatalogCache = globalThis as unknown as {
   __pte_categories?: { data: CatalogCategory[]; ts: number };
   __pte_featured?: { data: CatalogProduct[]; ts: number };

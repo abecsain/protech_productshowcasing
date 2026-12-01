@@ -28,6 +28,9 @@ interface ProductsCatalogViewProps {
   initialQuery: string;
 }
 
+const catalogResultCache = new Map<string, { products: CatalogProduct[]; total: number; ts: number }>();
+const CLIENT_CACHE_TTL_MS = 60_000;
+
 export default function ProductsCatalogView({
   initialCategories,
   initialProducts,
@@ -200,8 +203,33 @@ export default function ProductsCatalogView({
     }
   }, [categoryDrawerOpen]);
 
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Seed client cache with initial SSR data
+  useEffect(() => {
+    const initialKey = `${initialPage}|${initialCategory ?? ''}|${initialQuery.trim()}`;
+    catalogResultCache.set(initialKey, {
+      products: initialProducts,
+      total: initialTotal,
+      ts: Date.now(),
+    });
+  }, [initialPage, initialCategory, initialQuery, initialProducts, initialTotal]);
+
   // Fetch products on client filter/pagination changes
   const loadProducts = useCallback(async () => {
+    const cacheKey = `${page}|${selectedCategory ?? ''}|${debouncedSearchQuery.trim()}`;
+    const cached = catalogResultCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < CLIENT_CACHE_TTL_MS) {
+      setProducts(cached.products);
+      setTotal(cached.total);
+      setLoading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     try {
       const params = new URLSearchParams({
@@ -215,16 +243,29 @@ export default function ProductsCatalogView({
         params.set('category', String(selectedCategory));
       }
 
-      const res = await fetch(`/api/products?${params.toString()}`);
+      const res = await fetch(`/api/products?${params.toString()}`, {
+        signal: controller.signal,
+      });
       if (res.ok) {
         const data = await res.json();
-        setProducts(data.products || []);
-        setTotal(data.total || 0);
+        const nextProducts = data.products || [];
+        const nextTotal = data.total || 0;
+        catalogResultCache.set(cacheKey, {
+          products: nextProducts,
+          total: nextTotal,
+          ts: Date.now(),
+        });
+        setProducts(nextProducts);
+        setTotal(nextTotal);
       }
     } catch (e) {
-      console.error('Failed to load products', e);
+      if ((e as Error)?.name !== 'AbortError') {
+        console.error('Failed to load products', e);
+      }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [page, debouncedSearchQuery, selectedCategory]);
 
