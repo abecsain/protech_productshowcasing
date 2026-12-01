@@ -1,4 +1,4 @@
-import { revalidatePath, revalidateTag } from 'next/cache';
+import { revalidatePath, revalidateTag, unstable_cache } from 'next/cache';
 import { db, ensureSchema } from './db';
 import { buildCategoryTreeList, getDescendantCategoryIds, type CategoryTreeNode } from './categories';
 
@@ -50,6 +50,41 @@ export function cloudUrl(publicId: string, version: string, width = 300) {
 /**
  * Get category list directly from DB (3-level tree) so storefront and admin always stay in sync
  */
+async function queryCategoriesFromDb(): Promise<CatalogCategory[]> {
+  try {
+    const r = await db().execute(
+      'SELECT c.id, c.name, c.parent_id AS parentId, COUNT(p.id) AS productCount FROM categories c LEFT JOIN products p ON p.category_id=c.id GROUP BY c.id ORDER BY c.name'
+    );
+    return buildCategoryTreeList(
+      r.rows.map((row) => ({
+        id: Number(row.id),
+        name: String(row.name),
+        parentId: row.parentId ? Number(row.parentId) : null,
+        directProductCount: Number(row.productCount || 0),
+      }))
+    );
+  } catch {
+    await ensureSchema();
+    const r = await db().execute(
+      'SELECT c.id, c.name, c.parent_id AS parentId, COUNT(p.id) AS productCount FROM categories c LEFT JOIN products p ON p.category_id=c.id GROUP BY c.id ORDER BY c.name'
+    );
+    return buildCategoryTreeList(
+      r.rows.map((row) => ({
+        id: Number(row.id),
+        name: String(row.name),
+        parentId: row.parentId ? Number(row.parentId) : null,
+        directProductCount: Number(row.productCount || 0),
+      }))
+    );
+  }
+}
+
+const getSharedCachedCategories = unstable_cache(
+  queryCategoriesFromDb,
+  ['protech-catalog-categories'],
+  { tags: ['catalog-categories'], revalidate: 60 }
+);
+
 export async function getCachedCategories(): Promise<CatalogCategory[]> {
   const now = Date.now();
   const cached = globalCatalogCache.__pte_categories;
@@ -57,18 +92,7 @@ export async function getCachedCategories(): Promise<CatalogCategory[]> {
     return cached.data;
   }
 
-  await ensureSchema();
-  const r = await db().execute(
-    'SELECT c.id, c.name, c.parent_id AS parentId, COUNT(p.id) AS productCount FROM categories c LEFT JOIN products p ON p.category_id=c.id GROUP BY c.id ORDER BY c.name'
-  );
-  const tree = buildCategoryTreeList(
-    r.rows.map((row) => ({
-      id: Number(row.id),
-      name: String(row.name),
-      parentId: row.parentId ? Number(row.parentId) : null,
-      directProductCount: Number(row.productCount || 0),
-    }))
-  );
+  const tree = await getSharedCachedCategories();
   globalCatalogCache.__pte_categories = { data: tree, ts: Date.now() };
   return tree;
 }
@@ -77,22 +101,28 @@ export async function getCachedCategories(): Promise<CatalogCategory[]> {
  * Get featured products for /home (12 items) directly from DB
  * GUARANTEED: Absolutely NO price column selected or returned!
  */
-export async function getCachedFeaturedProducts(): Promise<CatalogProduct[]> {
-  const now = Date.now();
-  const cached = globalCatalogCache.__pte_featured;
-  if (cached && now - cached.ts < CACHE_TTL_MS) {
-    return cached.data;
+async function queryFeaturedProductsFromDb(): Promise<CatalogProduct[]> {
+  let prodsRes;
+  try {
+    prodsRes = await db().execute({
+      sql: `SELECT p.id, p.name, p.description, c.name AS category, c.id AS categoryId, p.created_at AS createdAt
+            FROM products p
+            JOIN categories c ON c.id = p.category_id
+            ORDER BY p.id DESC
+            LIMIT 12`,
+      args: [],
+    });
+  } catch {
+    await ensureSchema();
+    prodsRes = await db().execute({
+      sql: `SELECT p.id, p.name, p.description, c.name AS category, c.id AS categoryId, p.created_at AS createdAt
+            FROM products p
+            JOIN categories c ON c.id = p.category_id
+            ORDER BY p.id DESC
+            LIMIT 12`,
+      args: [],
+    });
   }
-
-  await ensureSchema();
-  const prodsRes = await db().execute({
-    sql: `SELECT p.id, p.name, p.description, c.name AS category, c.id AS categoryId, p.created_at AS createdAt
-          FROM products p
-          JOIN categories c ON c.id = p.category_id
-          ORDER BY p.id DESC
-          LIMIT 12`,
-    args: [],
-  });
 
   const prods = prodsRes.rows;
   if (prods.length === 0) return [];
@@ -118,7 +148,7 @@ export async function getCachedFeaturedProducts(): Promise<CatalogProduct[]> {
     }
   }
 
-  const featured = prods.map((r) => {
+  return prods.map((r) => {
     const pid = Number(r.id);
     const imgInfo = imagesByProdId[pid];
     return {
@@ -132,6 +162,22 @@ export async function getCachedFeaturedProducts(): Promise<CatalogProduct[]> {
       imageCount: imgInfo ? imgInfo.count : 0,
     };
   });
+}
+
+const getSharedCachedFeatured = unstable_cache(
+  queryFeaturedProductsFromDb,
+  ['protech-catalog-featured'],
+  { tags: ['catalog-products', 'catalog-categories'], revalidate: 60 }
+);
+
+export async function getCachedFeaturedProducts(): Promise<CatalogProduct[]> {
+  const now = Date.now();
+  const cached = globalCatalogCache.__pte_featured;
+  if (cached && now - cached.ts < CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const featured = await getSharedCachedFeatured();
   globalCatalogCache.__pte_featured = { data: featured, ts: Date.now() };
   return featured;
 }
@@ -164,8 +210,6 @@ export async function getCachedProductsPage({
   if (cachedPage && now - cachedPage.ts < CACHE_TTL_MS) {
     return cachedPage.data;
   }
-
-  await ensureSchema();
 
   const allCategories = await getCachedCategories();
   const catPathMap = new Map<number, string>();

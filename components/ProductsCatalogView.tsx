@@ -16,7 +16,7 @@ import Skeleton from '@/components/ui/Skeleton';
 import EmptyState from '@/components/ui/EmptyState';
 import { useCart } from '@/components/CartContext';
 import { usePrices } from '@/lib/usePrices';
-import { getCategoryAncestors } from '@/lib/categories';
+import { getCategoryAncestors, getDescendantCategoryIds } from '@/lib/categories';
 import type { CatalogProduct, CatalogCategory } from '@/lib/catalog';
 
 interface ProductsCatalogViewProps {
@@ -204,6 +204,11 @@ export default function ProductsCatalogView({
   }, [categoryDrawerOpen]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const fullCatalogRef = useRef<CatalogProduct[] | null>(
+    !initialCategory && !initialQuery.trim() && initialPage === 1 && initialTotal <= 24
+      ? initialProducts
+      : null
+  );
 
   // Seed client cache with initial SSR data
   useEffect(() => {
@@ -213,11 +218,37 @@ export default function ProductsCatalogView({
       total: initialTotal,
       ts: Date.now(),
     });
+    if (!initialCategory && !initialQuery.trim() && initialPage === 1 && initialTotal <= 24) {
+      fullCatalogRef.current = initialProducts;
+    }
   }, [initialPage, initialCategory, initialQuery, initialProducts, initialTotal]);
 
-  // Fetch products on client filter/pagination changes
+  // Fetch products on client filter/pagination changes (0ms local filter when full catalog is in memory!)
   const loadProducts = useCallback(async () => {
-    const cacheKey = `${page}|${selectedCategory ?? ''}|${debouncedSearchQuery.trim()}`;
+    const cleanQ = debouncedSearchQuery.trim();
+    if (fullCatalogRef.current) {
+      let filtered = fullCatalogRef.current;
+      if (selectedCategory) {
+        const subtreeIds = new Set(getDescendantCategoryIds(categories, selectedCategory));
+        filtered = filtered.filter((p) => subtreeIds.has(p.categoryId));
+      }
+      if (cleanQ) {
+        const ql = cleanQ.toLowerCase();
+        filtered = filtered.filter(
+          (p) =>
+            p.name.toLowerCase().includes(ql) ||
+            (p.description || '').toLowerCase().includes(ql)
+        );
+      }
+      const nextTotal = filtered.length;
+      const start = (page - 1) * 24;
+      setProducts(filtered.slice(start, start + 24));
+      setTotal(nextTotal);
+      setLoading(false);
+      return;
+    }
+
+    const cacheKey = `${page}|${selectedCategory ?? ''}|${cleanQ}`;
     const cached = catalogResultCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < CLIENT_CACHE_TTL_MS) {
       setProducts(cached.products);
@@ -236,8 +267,8 @@ export default function ProductsCatalogView({
         page: String(page),
         limit: '24',
       });
-      if (debouncedSearchQuery.trim()) {
-        params.set('q', debouncedSearchQuery.trim());
+      if (cleanQ) {
+        params.set('q', cleanQ);
       }
       if (selectedCategory) {
         params.set('category', String(selectedCategory));
@@ -255,6 +286,9 @@ export default function ProductsCatalogView({
           total: nextTotal,
           ts: Date.now(),
         });
+        if (!selectedCategory && !cleanQ && page === 1 && nextTotal <= 24) {
+          fullCatalogRef.current = nextProducts;
+        }
         setProducts(nextProducts);
         setTotal(nextTotal);
       }
@@ -267,7 +301,7 @@ export default function ProductsCatalogView({
         setLoading(false);
       }
     }
-  }, [page, debouncedSearchQuery, selectedCategory]);
+  }, [page, debouncedSearchQuery, selectedCategory, categories]);
 
   useEffect(() => {
     // Skip when state still matches SSR initial data (works in Strict Mode too)
@@ -470,9 +504,9 @@ export default function ProductsCatalogView({
               </div>
 
               {/* Product Grid State */}
-              {loading ? (
+              {loading && products.length === 0 ? (
                 <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
-                  {Array.from({ length: 24 }).map((_, idx) => (
+                  {Array.from({ length: 12 }).map((_, idx) => (
                     <div
                       key={idx}
                       className="bg-white rounded-2xl border border-slate-200 p-3 space-y-3"
@@ -485,7 +519,7 @@ export default function ProductsCatalogView({
                 </div>
               ) : products.length > 0 ? (
                 <>
-                  <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <div className={`grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 transition-opacity duration-150 ${loading ? 'opacity-60 pointer-events-none' : 'opacity-100'}`}>
                     {products.map((p, idx) => {
                       const price =
                         canSeePrices && prices[p.id] !== undefined ? prices[p.id] : undefined;
